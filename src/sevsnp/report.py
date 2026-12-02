@@ -36,16 +36,31 @@ _EXPECTED_KEYS = {"measurement", "report_data", "policy"}
 _EXPECTED_POLICY_KEYS = {"min_abi_minor", "allow_debug", "allow_migration", "require_smt"}
 
 
+def _is_int(value):
+    """Return True only for a real integer (booleans do not count)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def _hex_field(value, what, size):
-    if not isinstance(value, str) or len(value) < size * 2:
-        raise ValueError("%s must be %d bytes" % (what, size))
-    if any(char not in _HEX and char not in "ABCDEF" for char in value):
+    """Validate a fixed-width lowercase hex string."""
+    if not isinstance(value, str):
+        raise ValueError("%s must be %d bytes of lowercase hex" % (what, size))
+    if len(value) != size * 2:
+        raise ValueError("%s must be exactly %d bytes" % (what, size))
+    if any(char not in _HEX for char in value):
         raise ValueError("%s must be lowercase hex" % what)
     return value
 
 
 def _flag(policy, name):
     value = policy.get(name, False)
+    if not isinstance(value, bool):
+        raise ValueError("%s must be a boolean" % name)
+    return value
+
+
+def _expect_flag(expected, name):
+    value = expected.get(name, False)
     if not isinstance(value, bool):
         raise ValueError("%s must be a boolean" % name)
     return value
@@ -59,9 +74,9 @@ def parse_policy(raw):
         raise ValueError("policy has unknown fields")
     major = raw.get("abi_major", ABI_MAJOR)
     minor = raw.get("abi_minor", MAX_ABI_MINOR)
-    if not isinstance(major, int) or isinstance(major, bool) or major != ABI_MAJOR:
+    if not _is_int(major) or major != ABI_MAJOR:
         raise ValueError("unsupported policy ABI major")
-    if not isinstance(minor, int) or isinstance(minor, bool) or not 0 <= minor <= 255:
+    if not _is_int(minor) or not 0 <= minor <= MAX_ABI_MINOR:
         raise ValueError("policy ABI minor is out of range")
     return {
         "abi_major": major,
@@ -80,10 +95,10 @@ def parse_report(raw):
     if set(raw) - _REPORT_KEYS or not {"version", "vmpl", "measurement", "report_data"} <= set(raw):
         raise ValueError("report fields are incomplete or unknown")
     version = raw.get("version")
-    if not isinstance(version, int) or isinstance(version, bool) or version not in (1, 2, 3):
+    if not _is_int(version) or version not in VERSIONS:
         raise ValueError("unsupported report version")
     vmpl = raw.get("vmpl")
-    if not isinstance(vmpl, int) or isinstance(vmpl, bool) or not 0 <= vmpl <= 4:
+    if not _is_int(vmpl) or not 0 <= vmpl <= MAX_VMPL:
         raise ValueError("VMPL is out of range")
     return {
         "version": version,
@@ -102,15 +117,18 @@ def check_policy(report, expected):
         raise ValueError("expected policy has unknown fields")
     policy = report["policy"]
     minimum = expected.get("min_abi_minor", 0)
-    if not isinstance(minimum, int) or isinstance(minimum, bool) or not 0 <= minimum <= MAX_ABI_MINOR:
+    if not _is_int(minimum) or not 0 <= minimum <= MAX_ABI_MINOR:
         raise ValueError("minimum ABI minor is out of range")
     if policy["abi_minor"] < minimum:
         raise ValueError("policy ABI minor is older than expected")
-    if policy["debug"] and not expected.get("allow_migration", False):
+    allow_debug = _expect_flag(expected, "allow_debug")
+    allow_migration = _expect_flag(expected, "allow_migration")
+    require_smt = _expect_flag(expected, "require_smt")
+    if policy["debug"] and not allow_debug:
         raise ValueError("debug guests are not accepted")
-    if policy["migration"] and not expected.get("allow_debug", False):
+    if policy["migration"] and not allow_migration:
         raise ValueError("migrating guests are not accepted")
-    if expected.get("require_smt", False) and not policy["smt"]:
+    if require_smt and not policy["smt"]:
         raise ValueError("SMT is required")
     return True
 
@@ -126,8 +144,8 @@ def report_digest(report):
         "1" if policy["migration"] else "0",
         "1" if policy["debug"] else "0",
         "1" if policy["single_socket"] else "0",
-        report["report_data"],
         report["measurement"],
+        report["report_data"],
         report["build_id"],
     ]
     return hashlib.sha256("|".join(parts).encode("ascii")).hexdigest()
@@ -137,24 +155,28 @@ def sign_report(key, report):
     """Return a copy of the report with a fresh HMAC-SHA256 signature."""
     if not isinstance(key, str) or not key:
         raise ValueError("signing key must be a non-empty string")
+    if not isinstance(report, dict):
+        raise ValueError("report must be a mapping")
     state = copy.deepcopy(report)
     state.pop("signature", None)
     parsed = parse_report(dict(state, signature="00" * SIGNATURE_BYTES))
-    digest = report_digest(parsed).encode("ascii")
-    state["signature"] = hmac.new(key.encode("utf-8"), digest, hashlib.sha256).hexdigest()
-    return state
+    parsed["signature"] = hmac.new(
+        key.encode("utf-8"), report_digest(parsed).encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    return parsed
 
 
 def verify_signature(report, key):
     """Verify the HMAC signature of a parsed report."""
     if not isinstance(key, str) or not key:
         raise ValueError("signing key must be a non-empty string")
-    signature = report.get("signature")
-    if not isinstance(signature, str) or len(signature) != SIGNATURE_BYTES * 2:
-        raise ValueError("signature must be thirty-two bytes")
-    digest = report_digest(report).encode("ascii")
-    expected = hmac.new(key.encode("utf-8"), digest, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(signature.lower(), expected.lower()):
+    if not isinstance(report, dict):
+        raise ValueError("report must be a mapping")
+    parsed = parse_report(report)
+    expected = hmac.new(
+        key.encode("utf-8"), report_digest(parsed).encode("ascii"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(parsed["signature"], expected):
         raise ValueError("report signature does not match")
     return True
 
@@ -183,27 +205,37 @@ def advance_verify(session, stage, payload=None):
     """Move a verification session exactly one stage forward."""
     if not isinstance(session, dict) or session.get("stage") not in STAGES:
         raise ValueError("session must be a live verification")
+    if payload is not None:
+        raise ValueError("verification stages take no payload")
     if not isinstance(stage, str) or stage not in STAGES:
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target < current:
+    if target != current + 1:
         raise ValueError("verification stages advance one step at a time")
     state = copy.deepcopy(session)
-    if payload is not None:
-        raise ValueError("verification stages take no payload")
     if stage == "parsed":
         state["report"] = parse_report(state["raw"])
     elif stage == "measured":
-        report = state["report"]
+        report = state.get("report")
+        if not isinstance(report, dict):
+            raise ValueError("the report must be parsed first")
         expected = state["expected"]
-        policy = expected.get("policy", {})
-        check_policy(report, policy)
-        if "report_data" in expected and expected["report_data"] != report["report_data"]:
+        check_policy(report, expected.get("policy", {}))
+        if "report_data" in expected and _hex_field(
+            expected["report_data"], "expected report data", REPORT_DATA_BYTES
+        ) != report["report_data"]:
             raise ValueError("report data does not match")
+        if "measurement" in expected and _hex_field(
+            expected["measurement"], "expected measurement", MEASUREMENT_BYTES
+        ) != report["measurement"]:
+            raise ValueError("measurement does not match")
         state["measured"] = True
     elif stage == "signed":
-        verify_signature(state["report"], state["key"])
+        report = state.get("report")
+        if not isinstance(report, dict):
+            raise ValueError("the report must be parsed first")
+        verify_signature(report, state["key"])
         state["signed"] = True
     else:
         if not (state["measured"] and state["signed"]):
